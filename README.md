@@ -198,7 +198,8 @@ deploy/              部署相关（见下）
 mysql -uroot -p -e "CREATE DATABASE sharing DEFAULT CHARSET utf8mb4;"
 
 # 2. 按需改本地配置（默认连 localhost:3306/sharing、redis 6379）
-#    application-dev.yml 里带默认账号，直接跑通常不用改
+#    数据库密码、JWT 密钥请用环境变量注入：
+#    DB_PASSWORD=你的本地库密码 JWT_SECRET=本地随机串 mvn spring-boot:run
 
 # 3. 启动
 mvn spring-boot:run
@@ -235,14 +236,13 @@ mvn spring-boot:run
 
 ## 部署
 
-完整步骤见 [`deploy/DEPLOY.md`](deploy/DEPLOY.md)，上线路线与预算见 [`deploy/上线路线.md`](deploy/上线路线.md)。
+完整步骤见 [`deploy/DEPLOY.md`](deploy/DEPLOY.md)。
 
 `deploy/` 目录内容：
 
 | 文件 | 用途 |
 |---|---|
 | `DEPLOY.md` | 完整部署手册（从装 Docker 到 HTTPS） |
-| `上线路线.md` | 阶段划分、预算、时间线、故障速查 |
 | `nginx-share-system.conf` | 有域名时的 nginx 配置（含 noindex、防盗链） |
 | `nginx-share-system-ip.conf` | 备案期间只有 IP 时的临时配置 |
 | `share-system.env.example` | 容器内应用的环境变量模板 |
