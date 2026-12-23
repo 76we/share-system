@@ -1,8 +1,11 @@
 # 尘叙阁 · share-system
 
-一个图文分享社区的后端服务：用户注册登录、发布图文动态、话题、评论、点赞、收藏、好友、通知、相册与照片墙，配套一套可上线的部署方案（Docker Compose + nginx + 自动备份）。
+> **一句话**：Java 17 / Spring Boot 3.2 图文分享社区后端，60 个 REST 端点，配套可落地的 Docker Compose + nginx + 自动备份部署方案。
+> **设计看点**：事务提交后失效缓存、图片 EXIF/GPS 剥离与像素炸弹防护、Flyway 迁移纪律、Redis 限流与登录防爆破。
+> **配套前端**：[76we/share-frontend](https://github.com/76we/share-frontend)（Vue 3 + Vite）；本项目提供 REST API 与服务端渲染的分享页。
+> **本地启动**：建库 → 注入 `DB_PASSWORD` / `JWT_SECRET` → `mvn spring-boot:run`，详见下方「本地启动」。
 
-前端仓库：`share-frontend`（Vue 3 + Vite）。本项目只提供 REST API 与一个服务端渲染的分享页。
+一个图文分享社区的后端服务：用户注册登录、发布图文动态、话题、评论、点赞、收藏、好友、通知、相册与照片墙，配套一套可上线的部署方案（Docker Compose + nginx + 自动备份）。
 
 ---
 
