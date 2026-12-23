@@ -1,11 +1,11 @@
 # 尘叙阁 · share-system
 
-> **一句话**：Java 17 / Spring Boot 3.2 图文分享社区后端，60 个 REST 端点，配套可落地的 Docker Compose + nginx + 自动备份部署方案。
-> **设计看点**：事务提交后失效缓存、图片 EXIF/GPS 剥离与像素炸弹防护、Flyway 迁移纪律、Redis 限流与登录防爆破。
+> **一句话**：Java 17 / Spring Boot 3 图文分享社区后端，60 个 REST 端点、11 张表，业务代码 100 个类约 6900 行。
+> **设计看点**：事务提交后再失效缓存、Redis + Lua 原子点赞、图片 EXIF/GPS 剥离与像素炸弹防护、DFA 敏感词树、好友关系成对唯一约束。
 > **配套前端**：[76we/share-frontend](https://github.com/76we/share-frontend)（Vue 3 + Vite）；本项目提供 REST API 与服务端渲染的分享页。
 > **本地启动**：建库 → 注入 `DB_PASSWORD` / `JWT_SECRET` → `mvn spring-boot:run`，详见下方「本地启动」。
 
-一个图文分享社区的后端服务：用户注册登录、发布图文动态、话题、评论、点赞、收藏、好友、通知、相册与照片墙，配套一套可上线的部署方案（Docker Compose + nginx + 自动备份）。
+一个图文分享社区的后端服务：用户注册登录、发布图文动态、话题、评论、点赞、收藏、好友、通知、相册与照片墙。
 
 ---
 
@@ -16,12 +16,11 @@
 | 语言 / 运行时 | Java 17 |
 | 框架 | Spring Boot 3.2.10（Web、Validation、Actuator、Mail） |
 | 持久层 | MyBatis-Plus 3.5.18 + MySQL 8.0 |
-| 缓存 | Redis 7（登录限流、接口限流、关系缓存、验证码） |
-| 数据库迁移 | Flyway（`V1` → `V2`，禁止改历史脚本） |
+| 缓存 | Redis 7（缓存、Redis + Lua 原子计数、限流、验证码） |
 | 认证 | JWT（jjwt 0.11.5，无状态）+ Spring Security Crypto（BCrypt） |
+| 数据库迁移 | Flyway（`V1` → `V2`，禁止改历史脚本） |
 | 图片处理 | ImageIO + metadata-extractor（EXIF 方向转正、重编码、双尺寸） |
 | 接口文档 | springdoc-openapi 2.6.0（OpenAPI 3 + Swagger UI） |
-| 运维 | Docker Compose、nginx 反代、GitHub Actions、actuator health |
 
 ---
 
@@ -46,35 +45,18 @@
 
 ---
 
-## 架构
+## 请求链路
 
 ```
-                       ┌──────────────────────────────┐
-  浏览器（Vue SPA） ──▶ │  nginx                       │
-                       │  ├─ /            → dist/     │  静态文件
-                       │  ├─ /api/**      → :8080     │  剥掉 /api 前缀后反代
-                       │  └─ /images/**   → uploads/  │  图片直读磁盘
-                       └──────────────┬───────────────┘
-                                      │
-                       ┌──────────────▼───────────────┐
-                       │  Spring Boot（Docker 容器）   │
-                       │  Controller → Service → Mapper│
-                       └───┬──────────┬───────────┬───┘
-                           │          │           │
-                     ┌─────▼───┐ ┌────▼────┐ ┌────▼─────┐
-                     │ MySQL 8 │ │ Redis 7 │ │ 磁盘图片  │
-                     └─────────┘ └─────────┘ └──────────┘
+JWT 拦截器校验 → Controller（Bean Validation 参数校验）
+  → Service（@Transactional 业务事务）
+  → Mapper（MyBatis-Plus → MySQL 8）
+  → 事务提交 → TxHooks.afterCommit 失效缓存 → Result 统一响应
 ```
 
-一次请求的完整链路：
-
-```
-nginx 剥 /api → JWT 拦截器校验 → Controller 参数校验
-  → Service 事务 → MyBatis-Plus → 事务提交
-  → 提交后失效缓存（TxHooks.afterCommit）→ Result 统一响应
-```
-
-异常统一由 `GlobalExceptionHandler` 转成 `Result`，业务异常抛 `BusinessException`，不往外抛堆栈。
+- 缓存与限流走 Redis 7，图片落本地磁盘（原图 + 缩略图），事务提交后才失效缓存避免脏读回写。
+- 异常统一由 `GlobalExceptionHandler` 转成 `Result`，业务异常抛 `BusinessException`，不往外抛堆栈。
+- 线上由 nginx 剥 `/api` 前缀后反代到后端，详见文末「部署」。
 
 ---
 
@@ -90,11 +72,13 @@ nginx 剥 /api → JWT 拦截器校验 → Controller 参数校验
 
 ### 2. 点赞：关系与计数分离
 
-`LikeServiceImpl` 用两个 key：`like:rel:{userId}:{momentId}` 判断是否已赞，`like:count:{momentId}` 存计数。避免每次列表渲染 `COUNT(*)` 扫表。并发下的最终一致性由数据库唯一约束兜底，不依赖缓存。
+`service/service/impl/LikeServiceImpl.java`、`src/main/resources/scripts/like.lua`
+
+用两个 key：`like:rel:{userId}:{momentId}` 判断是否已赞，`like:count:{momentId}` 存计数，Redis + Lua 保证「查关系 + 改计数」原子执行，避免每次列表渲染 `COUNT(*)` 扫表。并发下的最终一致性由数据库唯一约束兜底，不依赖缓存。
 
 ### 3. 图片处理管线
 
-`entity/FileUtil`（383 行）
+`entity/FileUtil.java`（383 行）
 
 上传不是「存下来」那么简单，顺序很关键：
 
@@ -113,48 +97,42 @@ nginx 剥 /api → JWT 拦截器校验 → Controller 参数校验
 
 ### 4. 敏感词：DFA 字典树
 
-`common/SensitiveWordFilter`
+`common/SensitiveWordFilter.java`、`src/main/resources/sensitive-words.txt`
 
 不用 `String.contains` 逐个词扫 —— 那是 O(词数 × 文本长度)。把词库建成 Trie，一次遍历文本即可，复杂度只与文本长度有关，词库扩到几千条也不影响响应时间。
 
-### 5. 启动自检：把「配置错了但能跑起来」变成启动失败
+### 5. 好友关系：成对记录 + 唯一约束
 
-`common/StartupCheck`
-
-三类坑在启动时就拦下：
-
-- 上传目录写成相对路径（Linux 上写 `D:/uploads` 会被当成工作目录下的 `D:` 文件夹，图片写进去、nginx 找不到、**全站破图且不报错**）
-- 生产环境没配发件邮箱（注册验证码只打日志，用户永远收不到，表现为「一直提示验证码错误」）
-- 用 dev profile 起服务（dev 配置里带默认数据库密码和公开的 JWT 密钥）
-
-### 6. 限流与防爆破
-
-- `RateLimiter`：Redis 固定窗口计数，按 IP / 用户维度
-- `LoginGuard`：登录失败次数限制，挡住密码暴力破解
-
-### 7. 图片回收：软删 + 定时物理清理
-
-`service/PhotoPurgeTask`，每天 03:40（避开 03:00 的备份）：
-
-删除动作用软删，满 30 天后由定时任务物理删除 `moment_image` 行与磁盘文件（原图 + `_t` 缩略图一起删，否则留下孤儿文件慢慢吃磁盘）。参数全部可配：`PHOTO_PURGE_ENABLED` / `PHOTO_PURGE_DAYS` / `PHOTO_PURGE_CRON`。
-
-### 8. 数据库迁移纪律
-
-Flyway 管表结构，`src/main/resources/db/migration/`。规则只有一条：
-
-> **脚本一旦执行过就不要再改内容。** Flyway 校验 checksum，改一个字符就会启动失败。要调整结构只能新增 `V3__xxx.sql`，历史只往后长。
-
-同时 `clean-disabled: true`，防止误执行 `flyway clean` 清空整库。
-
-### 9. 好友关系：成对记录 + 唯一约束
+`service/service/impl/FriendshipServiceImpl.java`、`db/migration/V1__init_schema.sql`
 
 `friendship` 表不存「我关注了你」这种单向边，而是每个关系只存一行，`user_a` 固定放较小的 id、`user_b` 放较大的 id，配合 `UNIQUE KEY uk_pair (user_a, user_b)`。
 
 这样设计的直接收益：**A 反复点「加好友」不可能插出第二行**，重复申请由数据库拦住，不依赖应用层先查后插（那在并发下必然漏）。`from_user` 单独记录谁发起的，用来区分「我申请的你」和「你申请的我」。查询时 `(user_a = me OR user_b = me)` 一次拿到双方关系。
 
-### 10. 健康检查的取舍
+### 6. 好友照片墙：把 2N 次查询压成 4 次固定查询
 
-只暴露 `health` 且不显示细节，并**主动关掉邮件探针**：它每次都会真连一次 SMTP，邮件只是注册的旁路，SMTP 抖一下整个 health 变 DOWN，监控就会去重启一个其实完全正常的服务。这条在本地实测踩到过。
+`service/service/impl/PhotoWallServiceImpl.java`
+
+「好友可见」的照片墙如果逐个好友查动态、再逐条查图片，请求数随好友数线性增长。改成批量取 owner → 过滤可见性 → 批量查动态 → 批量查图片 → 内存聚合，查询次数与好友数脱钩。
+
+---
+
+## Java 技术点速查
+
+按技术点定位到源码，方便对照阅读：
+
+| 技术点 | 源码位置 |
+|---|---|
+| Spring `TransactionSynchronization` 提交后回调 | `common/TxHooks.java` |
+| Redis + Lua 原子操作、缓存与计数分离 | `service/service/impl/LikeServiceImpl.java`、`resources/scripts/like.lua` |
+| JWT 无状态鉴权 + BCrypt 密码加密 | `utils/JwtUtil.java`、`interceptor/LoginInterceptor.java` |
+| MyBatis-Plus 批量查询、分页上限 | `config/MybatisPlusConfig.java`、`service/service/impl/PhotoWallServiceImpl.java` |
+| Bean Validation + 全局异常处理 | `dto/*`、`common/GlobalExceptionHandler.java` |
+| 图片解码 / EXIF 方向 / 重编码 / 缩略图 | `entity/FileUtil.java` |
+| DFA 字典树敏感词过滤 | `common/SensitiveWordFilter.java` |
+| Redis 固定窗口限流、登录失败限流 | `common/RateLimiter.java`、`common/LoginGuard.java` |
+| Flyway 版本化建表 | `src/main/resources/db/migration/` |
+| springdoc OpenAPI 分组与公开端点清单 | `config/OpenApiConfig.java`、`common/PublicEndpoints.java` |
 
 ---
 
@@ -169,9 +147,9 @@ Flyway 管表结构，`src/main/resources/db/migration/`。规则只有一条：
 ## 目录结构
 
 ```
-src/main/java/com/we/sharesystem/
+src/main/java/com/we/sharesystem/       业务代码：100 个类，约 6900 行
 ├── common/          Result、业务异常、全局异常处理、限流、事务钩子、敏感词、启动自检
-├── config/          Web（CORS、静态资源映射）、Redis、MyBatis-Plus
+├── config/          Web（CORS、静态资源映射）、Redis、MyBatis-Plus、OpenAPI
 ├── controller/      12 个 REST 控制器
 ├── dto/             入参对象（带 Bean Validation 注解）
 ├── entity/          数据实体 + FileUtil（图片处理）
@@ -185,10 +163,34 @@ src/main/resources/
 ├── application.yml         公共配置
 ├── application-dev.yml     本地开发
 ├── application-prod.yml    生产
-└── db/migration/           Flyway 脚本
+├── db/migration/           Flyway 脚本
+└── scripts/like.lua        点赞 Lua 脚本
 
-deploy/              部署相关（见下）
+deploy/              部署脚本与手册（见文末「部署」）
 ```
+
+---
+
+## 接口约定
+
+- 统一响应体 `Result`：`{ code, message, data }`，`code = 200` 为成功
+- 业务失败抛 `BusinessException`，由 `GlobalExceptionHandler` 转成对应 `code`
+- 分页统一走 `PageParam`（页码从 1 开始），服务端限制单页上限 50
+- 认证：请求头 `Authorization: Bearer <token>`，由 `interceptor` 校验，无状态
+- 生产环境接口带 `/api` 前缀，由 nginx 剥掉后转发（后端自身不认识 `/api`）
+
+### 在线接口文档
+
+启动后打开 [http://localhost:8080/swagger-ui/index.html](http://localhost:8080/swagger-ui/index.html)（规范原文 `/v3/api-docs`）。
+
+用法：先调 `POST /users/login` 拿 token → 点右上角 **Authorize** 填入（只填 token 本身，不要带 `Bearer ` 前缀）→ 之后所有请求自动带 `Authorization` 头，可以直接点 **Try it out** 试。
+
+两处设计说明：
+
+- **哪些接口公开，只维护一份。** `common/PublicEndpoints` 是唯一事实来源，`WebConfig` 的拦截器按它放行，`OpenApiConfig` 按同一份清单去掉文档里的锁标。分两处写会出真事：今天放行了一个接口忘了同步文档，页面上它带着锁，看的人以为要登录，试一下发现能通 —— 比没有文档更糟。
+- **生产默认关闭。** 文档等于把全部接口和参数结构挂在公网上，对演示项目也没必要。需要时用 `SPRINGDOC_ENABLED=true` 临时打开，并确认 nginx 没有把 `/swagger-ui` 反代出去（默认配置只反代 `/api/` 与静态文件，天然进不来）。
+
+> 只能用 springdoc，不能用 springfox —— 后者依赖 `javax.*`，在 Spring Boot 3（`jakarta.*`）上根本起不来，这是 Boot 3 升级时最常见的坑之一。
 
 ---
 
@@ -214,59 +216,13 @@ mvn spring-boot:run
 
 ---
 
-## 接口约定
-
-- 生产环境所有接口带 `/api` 前缀，由 nginx 剥掉后转发（后端自身不认识 `/api`）
-- 统一响应体 `Result`：`{ code, message, data }`，`code = 200` 为成功
-- 业务失败抛 `BusinessException`，由 `GlobalExceptionHandler` 转成对应 `code`
-- 分页统一走 `PageParam`（页码从 1 开始）
-- 认证：请求头 `Authorization: Bearer <token>`，由 `interceptor` 校验，无状态
-
-### 在线接口文档
-
-启动后打开 **http://localhost:8080/swagger-ui/index.html**（规范原文 `/v3/api-docs`）。
-
-用法：先调 `POST /users/login` 拿 token → 点右上角 **Authorize** 填入（只填 token 本身，不要带 `Bearer ` 前缀）→ 之后所有请求自动带 `Authorization` 头，可以直接点 **Try it out** 试。
-
-两处设计说明：
-
-- **哪些接口公开，只维护一份。** `common/PublicEndpoints` 是唯一事实来源，`WebConfig` 的拦截器按它放行，`OpenApiConfig` 按同一份清单去掉文档里的锁标。分两处写会出真事：今天放行了一个接口忘了同步文档，页面上它带着锁，看的人以为要登录，试一下发现能通 —— 比没有文档更糟。
-- **生产默认关闭。** 文档等于把全部接口和参数结构挂在公网上，对演示项目也没必要。需要时用 `SPRINGDOC_ENABLED=true` 临时打开，并确认 nginx 没有把 `/swagger-ui` 反代出去（默认配置只反代 `/api/` 与静态文件，天然进不来）。
-
-> 只能用 springdoc，不能用 springfox —— 后者依赖 `javax.*`，在 Spring Boot 3（`jakarta.*`）上根本起不来，这是 Boot 3 升级时最常见的坑之一。
-
----
-
-## 部署
-
-完整步骤见 [`deploy/DEPLOY.md`](deploy/DEPLOY.md)。
-
-`deploy/` 目录内容：
-
-| 文件 | 用途 |
-|---|---|
-| `DEPLOY.md` | 完整部署手册（从装 Docker 到 HTTPS） |
-| `nginx-share-system.conf` | 有域名时的 nginx 配置（含 noindex、防盗链） |
-| `nginx-share-system-ip.conf` | 备案期间只有 IP 时的临时配置 |
-| `share-system.env.example` | 容器内应用的环境变量模板 |
-| `backup.sh` / `restore.sh` | 数据库与图片的备份 / 恢复 |
-| `photo-maintenance.sh` | 图片巡检（孤儿文件、缩略图缺失） |
-
-要点：
-
-- **配置分两份**：`.env` 给 docker compose 做变量插值（内存上限、端口、数据目录），`deploy/share-system.env` 给容器内的应用读（数据库密码、JWT 密钥、SMTP）。别混用。
-- **`docker-compose.yml` 里的内存上限必须按机器规格调。** 2G 机器上 MySQL 默认 `buffer pool 512M` 就吃掉一半，加上 JVM 和 Redis，一上传图片就被 OOM Killer 干掉，而现象是「容器自己消失了、日志里没有任何异常」。
-- **发布策略**：镜像按 commit sha 打 tag，健康检查通过后才更新 `latest`。回滚 = `BACKEND_TAG=<sha> docker compose up -d backend`。
-
----
-
 ## 测试
 
 ```bash
 mvn test
 ```
 
-6 个测试类、24 个用例：`JwtUtilTest`、`IpUtilTest`、`PageParamTest`、`SensitiveWordFilterTest`、`FileUtilTest`，以及 `ShareSystemApplicationTests`（加载完整的 Spring 上下文，能兜住 Bean 装配、配置绑定这类「编译通过但起不来」的问题）。
+6 个测试类、25 个用例：`JwtUtilTest`、`IpUtilTest`、`PageParamTest`、`SensitiveWordFilterTest`、`FileUtilTest`，以及 `ShareSystemApplicationTests`（加载完整的 Spring 上下文，能兜住 Bean 装配、配置绑定这类「编译通过但起不来」的问题）。
 
 `FileUtilTest` 用真实生成的图片验证四件事：
 
@@ -276,6 +232,15 @@ mvn test
 - 缩略图与原图同时生成，文件名符合 `xxx_t.jpg` 约定
 
 这是唯一能覆盖「图片处理顺序」这类时序 bug 的手段 —— 顺序反了不会报错，只会让照片躺着显示。
+
+---
+
+## 工程实践
+
+- **启动自检**（`common/StartupCheck`）：上传目录必须是绝对路径，否则启动失败 —— Linux 上写 `D:/uploads` 会被当成相对路径，图片写进工作目录下的 `D:` 文件夹，全站破图且不报错；`prod` 下缺发件邮箱或 `JWT_SECRET` 不足 32 位直接启动失败；非 `prod` 打醒目警告，提醒不要用 dev 配置上线。
+- **Flyway 迁移纪律**：脚本一旦执行过就不要改内容（校验 checksum，改一个字符就启动失败），要调整结构只能新增 `V3__xxx.sql`；`clean-disabled: true` 防止误清空库。
+- **图片回收**（`service/PhotoPurgeTask`）：软删满 30 天后定时物理删除数据库行与磁盘文件（原图 + 缩略图一起删），参数全部可配。
+- **健康检查的取舍**：只暴露 `health` 且不显示细节，并主动关掉邮件探针 —— 它每次都会真连一次 SMTP，SMTP 抖一下整个 health 变 DOWN，监控就会去重启一个其实完全正常的服务。
 
 ---
 
@@ -294,3 +259,11 @@ mvn test
 - 补并发一致性测试（同一条动态并发点赞的最终计数）
 - 图片存储抽象成接口，支持本地磁盘 / 对象存储切换
 - 给核心接口补 `@Operation` / `@Schema`，让文档说出「这个接口干什么」而不只是「它叫什么」
+
+---
+
+## 部署
+
+项目配套一套可落地的部署方案：Docker Compose + 宿主机 nginx + GitHub Actions 自动发布 + 备份/恢复与图片巡检脚本。完整步骤见 [`deploy/DEPLOY.md`](deploy/DEPLOY.md)。
+
+`deploy/` 目录：`DEPLOY.md`（完整手册）、`nginx-share-system.conf` / `nginx-share-system-ip.conf`（nginx 配置）、`share-system.env.example`（环境变量模板）、`backup.sh` / `restore.sh`（备份与恢复）、`photo-maintenance.sh`（图片巡检）。
